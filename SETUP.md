@@ -115,11 +115,11 @@ Drag in a retinal fundus photograph and press **Analyze**. You get:
   positive or poor-quality goes to a human
 - **Grad-CAM heatmaps** showing which part of the retina drove each score
 
-> **Use full-resolution fundus photographs.** The current model was found
-> (Dec 2026) to over-call disease on small or heavily compressed images -- a
-> healthy eye shrunk to ~250 px gets referred. A retrain that fixes this is
-> set up (`degrade_*` settings in `config.py`) and the checkpoint will be
-> updated once it passes `python -m evaluation.robustness`.
+> **Use full-resolution fundus photographs.** If the retina in the photo is
+> under 512 px across, the quality report shows `low resolution` and the eye
+> always goes to a human: below that size the model still finds glaucoma and
+> cataract well, but DR detection drops (AUROC 0.94 -> 0.81 at 256 px) and
+> about half of healthy eyes get flagged. See `python -m evaluation.robustness`.
 
 No fundus images handy? Search "fundus photograph" or grab a few from the
 public ODIR-5K dataset on Kaggle. Ordinary photographs will be rejected by the
@@ -214,14 +214,14 @@ On a held-out test set (used for neither training nor model selection):
 
 | | |
 |---|---|
-| Diabetic retinopathy AUROC (12,871 images) | **0.958** (95% CI 0.954–0.962) |
-| Glaucoma AUROC (770 images) | **0.969** (95% CI 0.957–0.979) |
-| DR severity, quadratic-weighted kappa | **0.839** |
-| DR severity, exact accuracy | 0.731 |
+| Diabetic retinopathy AUROC (12,871 images) | **0.955** (95% CI 0.952–0.959) |
+| Glaucoma AUROC (770 images) | **0.961** (95% CI 0.948–0.972) |
+| DR severity, quadratic-weighted kappa | **0.846** |
+| DR severity, exact accuracy | 0.740 |
 
 Cataract, AMD and hypertensive retinopathy have no test labels. On validation
 images from ODIR only -- one camera source, the honest comparison -- they reach
-0.970, 0.926 and 0.907, resting on 39, 40 and 21 positive examples. Mixed-source
+0.965, 0.940 and 0.889, resting on 39, 40 and 21 positive examples. Mixed-source
 validation scores are higher but inflated (see `README.md`, Limitations).
 
 **This is a research project, not a medical device.** Do not use it to diagnose

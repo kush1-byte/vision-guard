@@ -39,12 +39,12 @@ class Config:
 
     # ----- reporting scope -----
     # Which trained heads are considered validated enough to report. Judged on
-    # the 2026-11-20 balanced run (vision_guard_best.pt, epoch 3):
-    #   DR        test AUROC 0.958        Glaucoma  test AUROC 0.969
-    #   Cataract  val AUROC 0.970 (sharp ODIR images only)
-    #   AMD       val AUROC 0.926 (ODIR only, 40 positives) -- preliminary
-    #   Hypertensive retinopathy: 0.907 on just 21 positives, wide CI, and a
-    #   mean score of ~0.5 on true cases -- held back.
+    # the 2026-12-07 resolution-robust run (vision_guard_best.pt, epoch 4):
+    #   DR        test AUROC 0.955        Glaucoma  test AUROC 0.961
+    #   Cataract  val AUROC 0.965 (sharp ODIR images only)
+    #   AMD       val AUROC 0.940 (ODIR only, 40 positives) -- preliminary
+    #   Hypertensive retinopathy: 0.889 on just 21 positives, wide CI --
+    #   held back.
     # ODIR-only figures are quoted because the low-res Kaggle positives make the
     # mixed-source numbers optimistic (see evaluation notes).
     #
@@ -103,6 +103,12 @@ class Config:
     min_brightness: float = 25.0
     max_brightness: float = 230.0
     min_fundus_fraction: float = 0.15
+    # Smallest retina (longer side of the non-black area, in pixels) the model
+    # is trusted to auto-clear. Measured with evaluation.robustness: at 512 px
+    # healthy-eye scores barely move, at 256 px DR detection AUROC falls from
+    # 0.94 to 0.81 and half of healthy eyes are flagged. Below this the photo
+    # is still scored, but always goes to a human.
+    min_fundus_side: int = 512
 
     refer_threshold: float = 0.50       # prob >= this  -> treat as a positive screen
     uncertain_low: float = 0.35         # the "grey zone" that gets flagged as

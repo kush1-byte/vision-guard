@@ -252,10 +252,13 @@ images are ~250 px and almost all diseased; the healthy examples are mostly
 sharp ~3000 px ODIR photographs. A model can separate those by sharpness
 alone. Quote the ODIR-only validation figures (see `SETUP.md`), not the mixed
 ones, and run `python -m evaluation.robustness` on any new checkpoint: it
-checks whether a healthy eye's scores move when the photo is shrunk. The
-current checkpoint fails it (healthy eyes at 256 px are referred ~92% of the
-time); training now degrades a random half of all images so resolution stops
-being informative, and the checkpoint will be replaced once that run passes.
+checks both that a healthy eye's scores don't rise when the photo is shrunk,
+and that detection doesn't collapse. An earlier checkpoint referred ~90% of
+healthy eyes at 256 px. Training now degrades a random half of all images and
+picks the epoch on the mean of clean and 256 px validation AUROC; the shipped
+model passes at 512 px (healthy referral +8%). At 256 px it still drifts
+(healthy referral 24% -> 52%, DR AUROC 0.94 -> 0.81), so the app's quality
+gate sends any retina under `min_fundus_side` (512 px) to a human.
 
 **Within-split augmentation inflates the numbers.** The DR source ships
 pre-augmented copies of each eye. Copies of one eye never cross splits, but they

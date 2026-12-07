@@ -33,7 +33,13 @@ def assess_quality(rgb_image: np.ndarray) -> dict:
     # Variance of the Laplacian is a classic sharpness/blur measure: low = blurry.
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     # Fraction of the frame that is actually retina (not black border).
-    fundus_fraction = float((gray > 10).mean())
+    retina = gray > 10
+    fundus_fraction = float(retina.mean())
+    # Resolution of the retina itself, not of the canvas: a small fundus pasted
+    # onto a big black frame is still a low-resolution photo.
+    rows, cols = np.flatnonzero(retina.any(1)), np.flatnonzero(retina.any(0))
+    fundus_side = (int(max(rows[-1] - rows[0], cols[-1] - cols[0])) + 1
+                   if rows.size else 0)
 
     issues = []
     if brightness < CFG.min_brightness or brightness > CFG.max_brightness:
@@ -42,11 +48,14 @@ def assess_quality(rgb_image: np.ndarray) -> dict:
         issues.append("blurry_or_out_of_focus")
     if fundus_fraction < CFG.min_fundus_fraction:
         issues.append("insufficient_fundus_area")
+    if fundus_side < CFG.min_fundus_side:
+        issues.append("low_resolution")
 
     return {
         "brightness": round(brightness, 1),
         "sharpness": round(sharpness, 1),
         "fundus_fraction": round(fundus_fraction, 3),
+        "fundus_side": fundus_side,
         "issues": issues,
         "usable": len(issues) == 0,
     }

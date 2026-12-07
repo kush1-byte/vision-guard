@@ -17,9 +17,17 @@ there is no shortcut available inside the comparison):
     python -m evaluation.robustness                       # vision_guard_best.pt
     python -m evaluation.robustness --checkpoint checkpoints/other.pt
 
-PASS needs, at 256 px: no reported disease's mean score on healthy eyes rising
-by more than MAX_SCORE_SHIFT, and the referral rate rising by no more than
-MAX_REFERRAL_SHIFT.
+A model can fail in two opposite directions, and the verdict checks both:
+  - OVER-CALLING: healthy eyes look diseased once degraded (the shortcut).
+    Limits: MAX_SCORE_SHIFT per reported disease, MAX_REFERRAL_SHIFT overall.
+  - GOING BLIND: degraded photos stop being flagged at all, real disease
+    included. A model doing this looks great on healthy eyes alone, so the
+    AUROC of every reported disease may fall by at most MAX_AUROC_DROP.
+
+The verdict is taken at CFG.min_fundus_side, the smallest retina the app will
+auto-clear; smaller photos are always sent to a human by the quality gate, so
+the model's behaviour there cannot clear a patient. The 256 px result is still
+printed, as a measure of how far below that size the model can be trusted.
 """
 from __future__ import annotations
 
@@ -40,6 +48,7 @@ SIZES = [None, 512, 256, 224]      # None = the image as stored
 JPEG_QUALITY = 75
 MAX_SCORE_SHIFT = 0.10
 MAX_REFERRAL_SHIFT = 0.15
+MAX_AUROC_DROP = 0.10
 
 
 @torch.no_grad()
@@ -87,8 +96,10 @@ def main():
           f"Degraded = shrunk to N px, JPEG quality {JPEG_QUALITY}.")
     print(f"Referral uses the reported diseases: {', '.join(scope)}\n")
 
+    sizes = sorted(set(SIZES[1:]) | {CFG.min_fundus_side}, reverse=True)
+    sizes = [None] + sizes
     by_size = {}
-    for s in SIZES:
+    for s in sizes:
         deg = None if s is None else FixedDegrade(s, JPEG_QUALITY)
         by_size[s] = scores(model, CFG.manifest_val, odir.index, deg, device)
 
@@ -98,7 +109,7 @@ def main():
     print("1) HEALTHY eyes: mean score per disease, and share referred")
     print(f"{'size':>9} " + " ".join(f"{d[:12]:>12}" for d in TARGET_DISEASES) + "  referred")
     base_mean = base_ref = None
-    for s in SIZES:
+    for s in sizes:
         p = by_size[s][h]
         mean, ref = p.mean(0), referred(p, scope).mean()
         if s is None:
@@ -107,25 +118,39 @@ def main():
               + f"  {ref:8.0%}")
 
     print("\n2) AUROC on ODIR images (positives / negatives), original vs degraded")
-    print(f"{'disease':>26} {'n':>9} " + " ".join(f"{str(s or 'original'):>9}" for s in SIZES))
+    print(f"{'disease':>26} {'n':>9} " + " ".join(f"{str(s or 'original'):>9}" for s in sizes))
+    auc = {}
     for k, d in enumerate(TARGET_DISEASES):
         known = (odir[d] != -1).to_numpy()
         y = odir[d].to_numpy()[known]
         if len(np.unique(y)) < 2:
             continue
-        aucs = [roc_auc_score(y, by_size[s][known, k]) for s in SIZES]
+        auc[d] = {s: roc_auc_score(y, by_size[s][known, k]) for s in sizes}
         print(f"{d:>26} {f'{int(y.sum())}/{int((y == 0).sum())}':>9} "
-              + " ".join(f"{a:9.3f}" for a in aucs))
+              + " ".join(f"{auc[d][s]:9.3f}" for s in sizes))
 
-    p256 = by_size[256][h]
-    shift = {d: p256[:, TARGET_DISEASES.index(d)].mean()
-             - base_mean[TARGET_DISEASES.index(d)] for d in scope}
-    ref_shift = referred(p256, scope).mean() - base_ref
-    bad = [f"{d} +{v:.2f}" for d, v in shift.items() if v > MAX_SCORE_SHIFT]
-    ok = not bad and ref_shift <= MAX_REFERRAL_SHIFT
-    print(f"\nAt 256 px: referral rate {ref_shift:+.0%} vs original"
-          + (f"; scores rising too far: {', '.join(bad)}" if bad else ""))
-    print("RESULT:", "PASS -- quality does not drive the answer" if ok
+    def verdict(size):
+        p = by_size[size][h]
+        problems = [f"healthy {d} score +{v:.2f}" for d in scope
+                    if (v := p[:, TARGET_DISEASES.index(d)].mean()
+                        - base_mean[TARGET_DISEASES.index(d)]) > MAX_SCORE_SHIFT]
+        ref_shift = referred(p, scope).mean() - base_ref
+        if ref_shift > MAX_REFERRAL_SHIFT:
+            problems.append(f"healthy referral rate {ref_shift:+.0%}")
+        problems += [f"{d} AUROC -{drop:.3f}" for d in scope if d in auc
+                     if (drop := auc[d][None] - auc[d][size]) > MAX_AUROC_DROP]
+        print(f"  {size} px: " + ("; ".join(problems) if problems else
+              f"within limits (healthy referral {ref_shift:+.0%} vs original)"))
+        return not problems
+
+    print(f"\nLimits: healthy score +{MAX_SCORE_SHIFT}, referral "
+          f"+{MAX_REFERRAL_SHIFT:.0%}, AUROC -{MAX_AUROC_DROP}")
+    ok = verdict(CFG.min_fundus_side)
+    if 256 in by_size and CFG.min_fundus_side != 256:
+        print("  (below the quality gate, for information -- these photos always go to a human)")
+        verdict(256)
+    print(f"RESULT at {CFG.min_fundus_side} px:",
+          "PASS -- quality does not drive the answer" if ok
           else "FAIL -- low-quality photos change the answer")
 
 
