@@ -22,8 +22,8 @@ differ it is noted.
 ## 2. Clone and create a virtual environment
 
 ```powershell
-git clone <the repo url>
-cd Eye-detection
+git clone https://github.com/kush1-byte/vision-guard.git
+cd vision-guard
 
 python -m venv .venv
 .venv\Scripts\activate          # Windows
@@ -105,13 +105,21 @@ the file did not download — check `checkpoints/` contains a ~16 MB
 
 Drag in a retinal fundus photograph and press **Analyze**. You get:
 
-- probabilities for five conditions, with the 0.35–0.65 uncertainty band drawn
-  behind each bar
+- scores for **diabetic retinopathy, glaucoma, cataract and AMD**, with the
+  0.35–0.65 uncertainty band drawn behind each bar. AMD carries a "lower
+  confidence" tag (few validation examples); hypertensive retinopathy is shown
+  as *on hold* -- it is trained but not reliable enough to report yet
 - a diabetic-retinopathy severity stage
 - an image-quality report
 - a referral verdict — the app is a *screening* tool, so anything uncertain,
   positive or poor-quality goes to a human
 - **Grad-CAM heatmaps** showing which part of the retina drove each score
+
+> **Use full-resolution fundus photographs.** The current model was found
+> (Dec 2026) to over-call disease on small or heavily compressed images -- a
+> healthy eye shrunk to ~250 px gets referred. A retrain that fixes this is
+> set up (`degrade_*` settings in `config.py`) and the checkpoint will be
+> updated once it passes `python -m evaluation.robustness`.
 
 No fundus images handy? Search "fundus photograph" or grab a few from the
 public ODIR-5K dataset on Kaggle. Ordinary photographs will be rejected by the
@@ -150,45 +158,71 @@ Never commit that file. It is already in `.gitignore`.
 
 ## 7. Optional: retrain it yourself
 
-Only worth doing with an NVIDIA GPU — roughly 20 minutes per epoch on an
-RTX 4060, about 6 hours in total.
+Only worth doing with an NVIDIA GPU (install the CUDA build of torch in step 3).
+On a laptop RTX 4060 an epoch takes ~21 minutes; a full run is 3-5 hours.
+Keep the laptop plugged in, in its performance power mode, with sleep off --
+power-saving modes throttle the CPU, and data loading is CPU-bound.
 
-You need two datasets, both free but requiring a Kaggle account:
+### Datasets
 
-1. A **DR-severity** set in class-folder layout (`train/0` … `train/4`)
-2. **ODIR-5K** — <https://www.kaggle.com/datasets/andrewmvd/ocular-disease-recognition-odir5k>
+All free, all need a Kaggle account. Put the four Kaggle ones under
+`datasets/` exactly as shown (that folder is git-ignored):
 
-Then point `DR_ROOT` and the ODIR paths in `data/prepare_manifest.py` at your
-copies and run:
+| Dataset | Gives | Put it at |
+|---|---|---|
+| A **DR-severity** set in class-folder layout (`train/0` … `train/4`, `val/…`, `test/…`) | DR + severity | anywhere; set `DR_ROOT` in `data/prepare_manifest.py` (currently `D:/Eye_detection`) |
+| [ODIR-5K](https://www.kaggle.com/datasets/andrewmvd/ocular-disease-recognition-odir5k) | all 5 diseases | `datasets/ODIR/` (`full_df.csv` + `ODIR-5K/`) |
+| [EyePACS-AIROGS light v2](https://www.kaggle.com/datasets/deathtrooper/glaucoma-dataset-eyepacs-airogs-light-v2) | glaucoma | `datasets/AIROGS/` |
+| [AMDNet23](https://www.kaggle.com/datasets/orvile/macular-degeneration-disease-dataset) | AMD, cataract | `datasets/AMDNet23/` |
+| [Eye diseases classification](https://www.kaggle.com/datasets/gunavenkatdoddi/eye-diseases-classification) | cataract, glaucoma | `datasets/EyeDiseases/` |
+
+With the Kaggle CLI (`pip install kaggle`, API token in `~/.kaggle/kaggle.json`):
 
 ```powershell
-python -m data.prepare_manifest          # build the manifests
-python -u -m training.train              # train (resumable — see below)
-python -m evaluation.evaluate            # held-out test metrics
+kaggle datasets download -d andrewmvd/ocular-disease-recognition-odir5k -p datasets/ODIR --unzip
+kaggle datasets download -d deathtrooper/glaucoma-dataset-eyepacs-airogs-light-v2 -p datasets/AIROGS --unzip
+kaggle datasets download -d orvile/macular-degeneration-disease-dataset -p datasets/AMDNet23 --unzip
+kaggle datasets download -d gunavenkatdoddi/eye-diseases-classification -p datasets/EyeDiseases --unzip
 ```
 
-Training writes `checkpoints/last.pt` every epoch, so if the machine dies you
-can rerun the same command and it continues from the next epoch rather than
-starting over.
+### Build, train, check
+
+```powershell
+python -m data.prepare_manifest      # ~10-20 min the first time
+python -u -m training.train *> train_robust.log
+python -m evaluation.robustness      # must say PASS before you use the model
+python -m evaluation.evaluate        # held-out test metrics
+```
+
+`prepare_manifest` does more than list files: the two smaller Kaggle sets are
+largely re-packaged ODIR/EyePACS images, so it removes copies by comparing
+each eye's blood-vessel pattern (`data/dedupe.py`), and it caches resized
+copies of the ~3000 px ODIR photographs (`data/shrink_images.py`) so training
+is not stuck decoding them.
+
+Training starts from `checkpoints/vision_guard_5disease_odir_0.9501.pt` (set by
+`init_checkpoint` in `config.py`) and writes `checkpoints/last.pt` every epoch:
+if the machine dies, rerun the same command and it continues. Delete `last.pt`
+to start over. To watch progress from a second terminal:
+`powershell -ExecutionPolicy Bypass -File watch_training.ps1`.
 
 ---
 
 ## What the numbers mean
 
-On a held-out test set of 12,871 images (used for neither training nor
-model selection):
+On a held-out test set (used for neither training nor model selection):
 
 | | |
 |---|---|
-| Diabetic retinopathy AUROC | **0.9624** (95% CI 0.959–0.966) |
-| DR severity, quadratic-weighted kappa | **0.8510** |
-| DR severity, exact accuracy | 0.7449 |
+| Diabetic retinopathy AUROC (12,871 images) | **0.958** (95% CI 0.954–0.962) |
+| Glaucoma AUROC (770 images) | **0.969** (95% CI 0.957–0.979) |
+| DR severity, quadratic-weighted kappa | **0.839** |
+| DR severity, exact accuracy | 0.731 |
 
-Glaucoma, Cataract, AMD and Hypertensive Retinopathy have no test labels — the
-test split comes from the DR dataset only. Their validation figures are 0.939,
-0.986, 0.958 and 0.898, but those are optimistic, and each rests on 21–45
-positive examples. The `Limitations` section of `README.md` is honest about
-this and worth reading before quoting any of it.
+Cataract, AMD and hypertensive retinopathy have no test labels. On validation
+images from ODIR only -- one camera source, the honest comparison -- they reach
+0.970, 0.926 and 0.907, resting on 39, 40 and 21 positive examples. Mixed-source
+validation scores are higher but inflated (see `README.md`, Limitations).
 
 **This is a research project, not a medical device.** Do not use it to diagnose
 anyone.

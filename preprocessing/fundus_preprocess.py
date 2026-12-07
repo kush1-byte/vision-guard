@@ -83,3 +83,27 @@ def preprocess_fundus(image: np.ndarray,
     # INTER_AREA is the right choice when shrinking images.
     img = cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
     return img
+
+
+def degrade_quality(image: np.ndarray, long_side: int, jpeg_quality: int) -> np.ndarray:
+    """Make a sharp photograph look like a small, compressed one.
+
+    Used ONLY in training and validation, never at inference. The rare-disease
+    training data comes partly from Kaggle sets of ~250 px images, while the
+    healthy examples are mostly sharp ~3000 px ODIR photographs. Without this
+    step the model learns "low resolution = disease" (measured 2026-11-20: a
+    healthy eye shrunk to 256 px scored 0.71 glaucoma / 0.65 cataract). Applying
+    it at random to every class removes resolution as a clue.
+
+    The border is cropped first so `long_side` is the size of the fundus
+    itself, matching how those Kaggle images were cut.
+    """
+    img = crop_dark_borders(image)
+    h, w = img.shape[:2]
+    scale = long_side / max(h, w)
+    if scale < 1:
+        img = cv2.resize(img, (max(1, round(w * scale)), max(1, round(h * scale))),
+                         interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR),
+                           [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)])
+    return cv2.cvtColor(cv2.imdecode(buf, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)

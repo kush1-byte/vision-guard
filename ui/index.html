@@ -455,9 +455,11 @@ function render(d) {
       </div>`;
     }
     const cls = p >= 0.65 ? "hi" : (p >= 0.35 ? "mid" : "lo");
+    const prelim = (d.preliminary_diseases || []).includes(k)
+      ? ` <span class="untrained">lower confidence &mdash; limited validation data</span>` : "";
     return `<div class="row">
       <div class="rowhead">
-        <span class="name">${esc(LABEL[k] || k)}</span>
+        <span class="name">${esc(LABEL[k] || k)}${prelim}</span>
         <span class="val">${p.toFixed(3)}</span>
       </div>
       <div class="track">

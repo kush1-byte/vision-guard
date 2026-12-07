@@ -240,11 +240,22 @@ Read these before quoting any figure.
 against ~4.6k ODIR images. DR sees hundreds of times more supervision than the
 other four conditions, and its metrics are correspondingly far more reliable.
 
-**Three conditions rest on a few hundred examples.** Glaucoma, Cataract and AMD
-have roughly 230–255 training positives each; Hypertensive Retinopathy has ~107.
-Validation has 21 Hypertensive positives, which makes its AUROC statistically
-noisy — a swing of several points between epochs is sampling noise, not learning.
-Treat that head as indicative at best.
+**The rare conditions still rest on small numbers.** After adding EyePACS-AIROGS,
+AMDNet23 and the Kaggle "eye diseases" set (and removing ~1,500 copies of ODIR
+and EyePACS images they contain), training positives are Glaucoma 4,738,
+Cataract 929, AMD 376 and Hypertensive Retinopathy 107 -- no further public
+source exists for the last. Validation has 21 Hypertensive positives, so that
+head is held back in the app (`reported_diseases` in `config.py`).
+
+**Mixed-source scores are inflated by image resolution.** The added Kaggle
+images are ~250 px and almost all diseased; the healthy examples are mostly
+sharp ~3000 px ODIR photographs. A model can separate those by sharpness
+alone. Quote the ODIR-only validation figures (see `SETUP.md`), not the mixed
+ones, and run `python -m evaluation.robustness` on any new checkpoint: it
+checks whether a healthy eye's scores move when the photo is shrunk. The
+current checkpoint fails it (healthy eyes at 256 px are referred ~92% of the
+time); training now degrades a random half of all images so resolution stops
+being informative, and the checkpoint will be replaced once that run passes.
 
 **Within-split augmentation inflates the numbers.** The DR source ships
 pre-augmented copies of each eye. Copies of one eye never cross splits, but they

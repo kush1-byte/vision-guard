@@ -31,3 +31,6 @@ __pycache__/
 .idea/
 .DS_Store
 checkpoints/vision_guard_DRonly_*.pt
+# resume states and local backups of superseded runs
+checkpoints/last*.pt
+checkpoints/*_shortcut_*.pt

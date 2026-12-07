@@ -14,28 +14,55 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
 from config import CFG
 from data.datasets import FundusDataset
 from data.label_map import TARGET_DISEASES
 from models.vision_guard_net import VisionGuardNet
-from preprocessing.transforms import train_transforms, val_transforms
+from preprocessing.transforms import (FixedDegrade, RandomDegrade,
+                                      train_transforms, val_transforms)
 from training.losses import VisionGuardLoss
 from training.metrics import multilabel_auroc
 
 
-def compute_pos_weight(dataset):
+def balanced_sample_weights(df):
+    """Per-image draw weight, so the rare diseases are not drowned out.
+
+    DR has ~60k positives; glaucoma, cataract and AMD have hundreds to a few
+    thousand. Each rare disease's positives are drawn up to
+    `CFG.balance_target` times per epoch, but no single image more than
+    `CFG.balance_max_repeat` times on average -- repeating 100 hypertensive
+    images hundreds of times would only teach the model those 100 images.
+    """
+    w = np.ones(len(df), dtype=np.float64)
+    for d in TARGET_DISEASES:
+        if d == "DR":
+            continue
+        pos = (df[d] == 1).to_numpy()
+        if pos.sum() == 0:
+            continue
+        repeat = min(max(CFG.balance_target / pos.sum(), 1.0), CFG.balance_max_repeat)
+        w[pos] = np.maximum(w[pos], repeat)
+    return w
+
+
+def compute_pos_weight(dataset, sample_weights=None):
     """pos_weight[i] = (#negatives / #positives) for disease i, over KNOWN labels.
     Bigger weight -> the model is penalised more for missing that (rare) disease.
+
+    With balanced sampling the counts are the EXPECTED draws per epoch, not the
+    raw rows: the sampler has already boosted the positives, and correcting for
+    the raw imbalance on top of that would push the rare heads to over-call.
     """
     df = dataset.df
+    sw = np.ones(len(df)) if sample_weights is None else sample_weights
     weights = []
     for d in TARGET_DISEASES:
-        known = df[df[d] != -1][d]
-        pos = max((known == 1).sum(), 1)
-        neg = max((known == 0).sum(), 1)
+        col = df[d].to_numpy()
+        pos = max(sw[col == 1].sum(), 1.0)
+        neg = max(sw[col == 0].sum(), 1.0)
         weights.append(neg / pos)
     return torch.tensor(weights, dtype=torch.float32)
 
@@ -66,15 +93,44 @@ def main():
     print(f"Training on: {device}")
     CFG.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
+    degrade = (RandomDegrade(CFG.degrade_p, CFG.degrade_side_range,
+                             CFG.degrade_quality_range)
+               if CFG.degrade_p > 0 else None)
     train_ds = FundusDataset(CFG.manifest_train, train_transforms(CFG.image_size),
-                             CFG.image_size, CFG.use_clahe, CFG.use_denoise)
+                             CFG.image_size, CFG.use_clahe, CFG.use_denoise,
+                             degrade=degrade)
     val_ds = FundusDataset(CFG.manifest_val, val_transforms(CFG.image_size),
                            CFG.image_size, CFG.use_clahe, CFG.use_denoise)
+    # The same validation images, all at one low resolution. Mixed-source
+    # validation rewards a model for telling sources apart by sharpness; with
+    # every image equally degraded, only disease features can score.
+    val_low_ds = FundusDataset(CFG.manifest_val, val_transforms(CFG.image_size),
+                               CFG.image_size, CFG.use_clahe, CFG.use_denoise,
+                               degrade=FixedDegrade(CFG.val_degraded_side,
+                                                    CFG.val_degraded_quality))
+    if degrade is not None:
+        print(f"Degrading {CFG.degrade_p:.0%} of training images to "
+              f"{CFG.degrade_side_range[0]}-{CFG.degrade_side_range[1]} px, "
+              f"JPEG quality {CFG.degrade_quality_range[0]}-{CFG.degrade_quality_range[1]}")
 
-    train_loader = DataLoader(train_ds, batch_size=CFG.batch_size, shuffle=True,
+    sample_weights = balanced_sample_weights(train_ds.df) if CFG.balance_sampling else None
+    if sample_weights is not None:
+        # same number of draws per epoch as a plain shuffle, so epoch time is unchanged
+        sampler = WeightedRandomSampler(sample_weights, num_samples=len(train_ds),
+                                        replacement=True)
+        share = {d: sample_weights[(train_ds.df[d] == 1).to_numpy()].sum()
+                 / sample_weights.sum() for d in TARGET_DISEASES}
+        print("Balanced sampling, share of draws that are positive for: "
+              + ", ".join(f"{d} {s:.1%}" for d, s in share.items()))
+    else:
+        sampler = None
+    train_loader = DataLoader(train_ds, batch_size=CFG.batch_size,
+                              shuffle=sampler is None, sampler=sampler,
                               num_workers=CFG.num_workers, pin_memory=True)
     val_loader = DataLoader(val_ds, batch_size=CFG.batch_size, shuffle=False,
                             num_workers=CFG.num_workers, pin_memory=True)
+    val_low_loader = DataLoader(val_low_ds, batch_size=CFG.batch_size, shuffle=False,
+                                num_workers=CFG.num_workers, pin_memory=True)
 
     model = VisionGuardNet(CFG.backbone, CFG.num_diseases, CFG.num_severity,
                            CFG.pretrained, CFG.dropout).to(device)
@@ -88,7 +144,7 @@ def main():
     if unsupervised:
         print(f"NOT supervised (no labels in this manifest): {', '.join(unsupervised)}")
 
-    pos_weight = compute_pos_weight(train_ds).to(device)
+    pos_weight = compute_pos_weight(train_ds, sample_weights).to(device)
     criterion = VisionGuardLoss(pos_weight=pos_weight,
                                 severity_weight=CFG.severity_loss_weight)
     optimizer = torch.optim.AdamW(model.parameters(), lr=CFG.lr,
@@ -110,12 +166,18 @@ def main():
         patience = state["patience"]
         start_epoch = state["epoch"] + 1
         print(f"Resuming from {resume_path}: epoch {state['epoch']} done, "
-              f"best macro-AUROC {best_auroc:.4f}, patience {patience}/"
+              f"best selection score {best_auroc:.4f}, patience {patience}/"
               f"{CFG.early_stop_patience}")
         if start_epoch > CFG.epochs:
             print(f"Nothing to do: {state['epoch']} epochs already completed. "
                   f"Raise CFG.epochs or delete {resume_path} to start over.")
             return
+    elif CFG.init_checkpoint and CFG.init_checkpoint.exists():
+        # Warm start: weights only. Optimizer, schedule and best score start
+        # fresh, because the data (and so the validation set) has changed.
+        state = torch.load(CFG.init_checkpoint, map_location=device, weights_only=False)
+        model.load_state_dict(state["model_state"])
+        print(f"Starting from weights in {CFG.init_checkpoint}")
 
     for epoch in range(start_epoch, CFG.epochs + 1):
         model.train()
@@ -145,22 +207,31 @@ def main():
 
         scheduler.step()
         metrics = evaluate(model, val_loader, device)
+        low = evaluate(model, val_low_loader, device)
+        # best_auroc below holds this selection score, not the clean macro
+        score = (metrics["macro"] + low["macro"]) / 2
         avg_loss = running / max(len(train_loader), 1)
         print(f"Epoch {epoch:02d} | loss {avg_loss:.4f} | "
               f"macro-AUROC {metrics['macro']:.4f} | "
               + " ".join(f"{d}:{metrics[d]:.3f}" for d in TARGET_DISEASES
                          if metrics[d] is not None))
+        print(f"         low-res {CFG.val_degraded_side}px macro-AUROC {low['macro']:.4f} | "
+              + " ".join(f"{d}:{low[d]:.3f}" for d in TARGET_DISEASES
+                         if low[d] is not None)
+              + f" | selection score {score:.4f}")
 
-        if metrics["macro"] > best_auroc:
-            best_auroc, patience = metrics["macro"], 0
+        if score > best_auroc:
+            best_auroc, patience = score, 0
             ckpt = CFG.checkpoint_dir / "vision_guard_best.pt"
             torch.save({"model_state": model.state_dict(),
                         "backbone": CFG.backbone,
-                        "macro_auroc": best_auroc,
+                        "macro_auroc": metrics["macro"],
+                        "macro_auroc_low_res": low["macro"],
+                        "selection_score": score,
                         # heads that actually saw labels; the rest stay at their
                         # random init and must not be read as predictions
                         "trained_diseases": supervised}, ckpt)
-            print(f"  -> saved new best ({best_auroc:.4f}) to {ckpt}")
+            print(f"  -> saved new best (selection score {best_auroc:.4f}) to {ckpt}")
         else:
             patience += 1
 
@@ -184,7 +255,7 @@ def main():
             print("Early stopping.")
             break
 
-    print(f"Done. Best macro-AUROC: {best_auroc:.4f}")
+    print(f"Done. Best selection score (mean of clean and low-res macro-AUROC): {best_auroc:.4f}")
 
 
 if __name__ == "__main__":

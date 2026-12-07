@@ -19,12 +19,17 @@ from __future__ import annotations
 import os
 import random
 
+import numpy as np
 import pandas as pd
 
 from data.label_map import (TARGET_DISEASES, ODIR_COLUMN_MAP, MURED_COLUMN_MAP,
                             APTOS_SEVERITY_COLUMN)
 
 UNKNOWN = -1
+DEDUPE_CACHE = "datasets/dedupe_thumbs.npz"
+# Fingerprint similarity at or above which two images are the same photograph.
+# Chosen from the measured overlap described in data/dedupe.py.
+DUP_MIN_SIMILARITY = 0.7
 
 
 def _empty_row(image_path):
@@ -156,6 +161,84 @@ def load_severity_imagefolder(split_dir, exclude_base_ids=None):
     return rows
 
 
+def load_class_folders(root, folder_to_disease):
+    """A single-label ImageFolder: <root>/<class>/<image>.
+
+    `folder_to_disease` maps each class folder to one of TARGET_DISEASES, or to
+    "normal". As with ODIR's per-eye labels, a positive says nothing about the
+    other four diseases, so those stay UNKNOWN; only a "normal" image is a
+    negative for all five. Folders not in the map are skipped.
+    """
+    rows = []
+    for folder, disease in folder_to_disease.items():
+        class_dir = os.path.join(root, folder)
+        for fname in sorted(os.listdir(class_dir)):
+            if not fname.lower().endswith((".jpg", ".jpeg", ".png")):
+                continue
+            row = _empty_row(os.path.join(class_dir, fname))
+            if disease == "normal":
+                for d in TARGET_DISEASES:
+                    row[d] = 0
+            else:
+                row[disease] = 1
+            rows.append(row)
+    return rows
+
+
+def load_airogs(split_dir):
+    """EyePACS-AIROGS-light: <split>/RG (referable glaucoma) and <split>/NRG.
+
+    NRG means "no referable glaucoma", not "healthy eye" -- these are EyePACS
+    screening photographs and plenty of them show DR. So NRG is a negative for
+    Glaucoma ONLY; the other four diseases stay UNKNOWN.
+    """
+    rows = []
+    for folder, label in (("RG", 1), ("NRG", 0)):
+        class_dir = os.path.join(split_dir, folder)
+        for fname in sorted(os.listdir(class_dir)):
+            row = _empty_row(os.path.join(class_dir, fname))
+            row["Glaucoma"] = label
+            rows.append(row)
+    return rows
+
+
+def drop_near_duplicates(rows, reference_rows, label, exclude_names=frozenset()):
+    """Remove rows that would put one photograph in the manifest twice:
+
+      * a near-copy of any image in `reference_rows` (vessel fingerprint),
+      * a near-copy of an earlier row of `rows` itself (so a later random
+        split cannot straddle a duplicate pair),
+      * a file whose name is in `exclude_names` -- ODIR filenames, and the
+        EyePACS names ("10007_left.jpeg") the DR-severity set already holds.
+        Names catch copies the fingerprint misses (re-cropped or re-processed
+        images); a few may be distinct photos, which costs only a few rows.
+    """
+    from data.dedupe import fingerprints, best_match, internal_duplicates
+    if not rows:
+        return rows
+    paths = [r["image_path"] for r in rows]
+    ref = [r["image_path"] for r in reference_rows]
+    f = fingerprints(paths + ref, DEDUPE_CACHE)
+    fq = f[:len(paths)]
+    copy_ref = (best_match(fq, f[len(paths):])[1] >= DUP_MIN_SIMILARITY
+                if ref else np.zeros(len(rows), dtype=bool))
+    copy_self = internal_duplicates(fq, DUP_MIN_SIMILARITY)
+    by_name = np.array([os.path.basename(p) in exclude_names for p in paths])
+    drop = copy_ref | copy_self | by_name
+    print(f"  {label}: dropped {int(drop.sum())} of {len(rows)} "
+          f"({int(copy_ref.sum())} copy earlier datasets, {int(copy_self.sum())} "
+          f"repeat within this one, {int(by_name.sum())} by file name)")
+    return [r for r, d in zip(rows, drop) if not d]
+
+
+def split_rows(rows, val_fraction, seed=0):
+    """Random image-level split, for datasets that publish no patient ids."""
+    rows = list(rows)
+    random.Random(seed).shuffle(rows)
+    n_val = int(round(val_fraction * len(rows)))
+    return rows[n_val:], rows[:n_val]
+
+
 def base_id(filename):
     """'001639a390f0-600-FA.jpg' -> '001639a390f0' (one real eye, many crops)."""
     return os.path.splitext(filename)[0].split("-")[0]
@@ -194,6 +277,15 @@ if __name__ == "__main__":
     DR_ROOT = "D:/Eye_detection"
     ODIR_CSV = "datasets/ODIR/full_df.csv"
     ODIR_IMAGES = "datasets/ODIR/ODIR-5K/ODIR-5K/Training Images"
+    # Kaggle: deathtrooper/glaucoma-dataset-eyepacs-airogs-light-v2
+    AIROGS_ROOT = "datasets/AIROGS/eyepac-light-v2-512-jpg"
+    # Kaggle: orvile/macular-degeneration-disease-dataset
+    AMDNET_ROOT = ("datasets/AMDNet23/AMDNet23 Fundus Image Dataset for Age-Related "
+                   "Macular Degeneration Disease Detection/AMDNet23 Fundus Image "
+                   "Dataset for  Age-Related Macular Degeneration Disease "
+                   "Detection/AMDNet23 Dataset")
+    # Kaggle: gunavenkatdoddi/eye-diseases-classification
+    EYEDIS_ROOT = "datasets/EyeDiseases/dataset"
 
     train_dir = os.path.join(DR_ROOT, "train")
     val_dir = os.path.join(DR_ROOT, "val")
@@ -233,7 +325,49 @@ if __name__ == "__main__":
         train_rows += o_train
         val_rows += o_val
     else:
+        odir = []
         print(f"ODIR not found at {ODIR_CSV} -- building DR-only manifests.")
+
+    # --- source 3: EyePACS-AIROGS-light (glaucoma, ships its own split) ---
+    test_extra = []
+    if os.path.isdir(AIROGS_ROOT):
+        a_train = load_airogs(os.path.join(AIROGS_ROOT, "train"))
+        a_val = load_airogs(os.path.join(AIROGS_ROOT, "validation"))
+        test_extra += load_airogs(os.path.join(AIROGS_ROOT, "test"))
+        print(f"  AIROGS: {len(a_train)} train / {len(a_val)} val")
+        train_rows += a_train
+        val_rows += a_val
+
+    # --- sources 4 & 5: single-label Kaggle sets for cataract / AMD / glaucoma ---
+    # Both are partly re-packaged ODIR, and their "normal" images are partly
+    # EyePACS photographs that the DR-severity set already holds. Copies are
+    # dropped first -- otherwise one photograph could train on one side and
+    # validate on the other. Their DR folders are not used at all: they are
+    # EyePACS too, and 60k DR positives need no help.
+    seen = list(odir)
+    # EyePACS ships "<id>.jpeg"; ODIR-derived copies keep ODIR's own filename.
+    known_names = {os.path.basename(r["image_path"]) for r in odir}
+    for split in ("train", "val", "test"):
+        known_names |= {i + ".jpeg" for i in
+                        collect_base_ids(os.path.join(DR_ROOT, split))}
+
+    if os.path.isdir(AMDNET_ROOT):
+        amd_map = {"amd": "AMD", "cataract": "Cataract", "normal": "normal"}
+        m_train = load_class_folders(os.path.join(AMDNET_ROOT, "train"), amd_map)
+        m_val = load_class_folders(os.path.join(AMDNET_ROOT, "valid"), amd_map)
+        m_train = drop_near_duplicates(m_train, seen, "AMDNet23 train", known_names)
+        m_val = drop_near_duplicates(m_val, seen + m_train, "AMDNet23 val", known_names)
+        train_rows += m_train
+        val_rows += m_val
+        seen += m_train + m_val
+
+    if os.path.isdir(EYEDIS_ROOT):
+        e_rows = load_class_folders(EYEDIS_ROOT, {
+            "cataract": "Cataract", "glaucoma": "Glaucoma", "normal": "normal"})
+        e_rows = drop_near_duplicates(e_rows, seen, "EyeDiseases", known_names)
+        e_train, e_val = split_rows(e_rows, 0.15)
+        train_rows += e_train
+        val_rows += e_val
 
     build("datasets/train_manifest.csv", [train_rows])
     build("datasets/val_manifest.csv", [val_rows])
@@ -245,7 +379,11 @@ if __name__ == "__main__":
     if os.path.isdir(test_dir):
         seen = train_ids | collect_base_ids(val_dir)
         test_rows = load_severity_imagefolder(test_dir, exclude_base_ids=seen)
-        build("datasets/test_manifest.csv", [test_rows])
+        build("datasets/test_manifest.csv", [test_rows, test_extra])
+
+    # --- read oversized photographs from one-time shrunk copies (speed only) ---
+    from data.shrink_images import apply_to_manifests
+    apply_to_manifests()
 
     # --- report what each head will actually be supervised on ---
     for name, path in [("train", "datasets/train_manifest.csv"),

@@ -14,14 +14,14 @@
 # ever opens the log for reading.
 
 param(
-    [string]$Log = "D:\Eye-detection\train_5disease.log",
+    [string]$Log = "D:\Eye-detection\train_robust.log",
     [int]$IntervalMs = 400
 )
 
 $ErrorActionPreference = "Stop"
 
 # lines worth scrolling; everything else is progress-bar churn
-$keep = '^(Epoch \d+ \|| *-> saved new best|Early stopping|Done\.|Training on:|Supervised heads:|NOT supervised|Resuming from)'
+$keep = '^(Epoch \d+ \||\s+low-res |Degrading | *-> saved new best|Early stopping|Done\.|Training on:|Supervised heads:|NOT supervised|Resuming from|Starting from weights|Balanced sampling)'
 
 $printed = New-Object 'System.Collections.Generic.HashSet[string]'
 $lastBar = ""

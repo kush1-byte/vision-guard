@@ -108,6 +108,9 @@ class VisionGuardPredictor:
             "reported_diseases": (sorted(self.reported_diseases)
                                   if self.reported_diseases else None),
             "held_diseases": held,
+            "preliminary_diseases": sorted(
+                d for d in CFG.preliminary_diseases
+                if self.reported_diseases is None or d in self.reported_diseases),
             "dr_severity": {
                 "stage": SEVERITY_CLASSES[severity_idx],
                 "confidence": float(severity_probs[severity_idx]),
